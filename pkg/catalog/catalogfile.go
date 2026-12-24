@@ -53,13 +53,20 @@ type ChangeFileDoc struct {
 // baseline+changes round trip unchanged even when nothing here touches
 // them.
 func Apply(catalog []byte, changeRaw []byte) ([]byte, error) {
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(catalog, &doc); err != nil {
-		return nil, fmt.Errorf("catalogfile: parsing catalog: %w", err)
-	}
 	var change ChangeFileDoc
 	if err := json.Unmarshal(changeRaw, &change); err != nil {
 		return nil, fmt.Errorf("catalogfile: parsing change file: %w", err)
+	}
+	return applyChange(catalog, change)
+}
+
+// applyChange is Apply's folding step, taking an already-decoded change so
+// a caller that builds one in memory (Merge) need not marshal it to JSON
+// just for Apply to parse it straight back.
+func applyChange(catalog []byte, change ChangeFileDoc) ([]byte, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(catalog, &doc); err != nil {
+		return nil, fmt.Errorf("catalogfile: parsing catalog: %w", err)
 	}
 
 	resources, err := arrayField(doc, "resources")
