@@ -107,7 +107,30 @@ type PublishDirectives struct {
 	// PriorState[id] -- a tombstone keeps those, it only drops
 	// isActive/baseline/changes.
 	Retire bool
+
+	// UpdateMode decides how Catalog relates to this catalogId's prior
+	// content (beckn.yaml publishDirectives[].updateMode). Empty means
+	// UpdateModeMerge, beckn.yaml's default. With no prior state the two
+	// modes are the same: Catalog becomes the baseline as submitted.
+	UpdateMode UpdateMode
 }
+
+// UpdateMode is how a submission's Catalog combines with the catalog's
+// prior content.
+type UpdateMode string
+
+const (
+	// UpdateModeMerge upserts the submitted resources and offers by id
+	// into the prior catalog and overlays the submitted top-level fields;
+	// anything not submitted is kept. It never removes an item -- that
+	// takes UpdateModeFull. A resubmitted item replaces the prior one
+	// whole, it is not patched field by field. See catalog.Merge.
+	UpdateModeMerge UpdateMode = "MERGE"
+
+	// UpdateModeFull treats Catalog as the catalog's complete content:
+	// any prior resource or offer it leaves out is removed.
+	UpdateModeFull UpdateMode = "FULL"
+)
 
 // Params is everything one Publish call needs, all as explicit values --
 // no config is loaded or stored here, and no key material is held between
@@ -427,6 +450,21 @@ func (p Params) retireOne(ctx context.Context, id string, now time.Time, fileNex
 func (p Params) publishOne(ctx context.Context, sub Submission, prior store.CatalogState, fileNextUpdate time.Time) (outcome, catalog.CatalogEntry, error) {
 	log := p.logger()
 	hasPrior := prior.Catalog != nil
+
+	// Under MERGE the catalog being published is prior + submission, not
+	// the submission alone. sub is this call's own copy, so replacing its
+	// Catalog here makes every later step -- isActive, Diff, a baseline,
+	// "latest" -- work from the merged content without the caller's
+	// Params.Catalogs changing.
+	updateMode := effectiveUpdateMode(sub.Directives.UpdateMode)
+	if hasPrior && updateMode == UpdateModeMerge {
+		merged, err := catalog.Merge(prior.Catalog, sub.Catalog)
+		if err != nil {
+			return outcome{}, catalog.CatalogEntry{}, err
+		}
+		sub.Catalog = merged
+	}
+
 	catalogType := sub.CatalogType
 	if catalogType == "" {
 		catalogType = "REGULAR"
@@ -476,7 +514,7 @@ func (p Params) publishOne(ctx context.Context, sub Submission, prior store.Cata
 			return outcome{}, catalog.CatalogEntry{}, err
 		}
 		contentChanged = !diff.Resources.IsEmpty() || !diff.Offers.IsEmpty() || changeCatalog != nil
-		log.DebugContext(ctx, "catalog/publisher: diffed against prior state", "catalogId", sub.CatalogID,
+		log.DebugContext(ctx, "catalog/publisher: diffed against prior state", "catalogId", sub.CatalogID, "updateMode", updateMode,
 			"upserts", len(diff.Resources.Upserts)+len(diff.Offers.Upserts), "removals", len(diff.Resources.Removals)+len(diff.Offers.Removals),
 			"attributesChanged", changeCatalog != nil, "contentChanged", contentChanged)
 	}
@@ -825,7 +863,21 @@ func validateSubmission(sub Submission) error {
 	if c.ID == "" || len(c.Descriptor) == 0 {
 		return fmt.Errorf("catalog missing id/descriptor")
 	}
+	switch sub.Directives.UpdateMode {
+	case "", UpdateModeMerge, UpdateModeFull:
+	default:
+		return fmt.Errorf("invalid updateMode %q (must be %q or %q)", sub.Directives.UpdateMode, UpdateModeMerge, UpdateModeFull)
+	}
 	return nil
+}
+
+// effectiveUpdateMode resolves an unset UpdateMode to UpdateModeMerge,
+// beckn.yaml's default.
+func effectiveUpdateMode(m UpdateMode) UpdateMode {
+	if m == "" {
+		return UpdateModeMerge
+	}
+	return m
 }
 
 func (p Params) catalogPartURL(filename, suffix string) string {

@@ -156,7 +156,7 @@ func DetectChange(entry CatalogEntry, entryCursor, contentCursor int64, seen boo
 func ResolveScope(entry CatalogEntry, callerNetworks []string) (take bool, visibleTo []string)
 ```
 
-**Change-file (diff) documents** (`catalogfile.go`, `diff.go`):
+**Change-file (diff) documents** (`catalogfile.go`, `diff.go`, `merge.go`):
 
 ```go
 type DiffBlock struct {
@@ -179,6 +179,10 @@ func ItemID(raw json.RawMessage) (string, error)
 
 type CatalogDiff struct { Resources, Offers DiffBlock }
 func Diff(prior, next json.RawMessage) (CatalogDiff, json.RawMessage, error)
+
+// MERGE: upsert submitted resources/offers by id into prior, overlay
+// submitted top-level fields, keep everything else. Never removes.
+func Merge(prior, submitted json.RawMessage) (json.RawMessage, error)
 ```
 
 **Catalog file document** (`filedoc.go`):
@@ -314,13 +318,24 @@ type Submission struct {
     Dependencies []catalog.MasterDependency
     CrawlHint    string
     Catalog      json.RawMessage
+    Directives   PublishDirectives
 }
+
+type PublishDirectives struct {
+    ForceBaseline bool       // always emit a fresh baseline (compaction)
+    Retire        bool       // sign a tombstone instead of publishing
+    UpdateMode    UpdateMode // "" or UpdateModeMerge (default), or UpdateModeFull
+}
+
+type UpdateMode string
+const (
+    UpdateModeMerge UpdateMode = "MERGE"
+    UpdateModeFull  UpdateMode = "FULL"
+)
 
 type Params struct {
     Catalogs                       []Submission
     PriorState                     map[string]store.CatalogState
-    Retire                         []string
-    ForceBaseline                  bool
     CompactionChangeCountThreshold int
     CompactionSizeRatioThreshold   float64
     Gzip                           bool
@@ -360,6 +375,13 @@ type Result struct {
 func IndexURL(publicBaseURL string) string
 func Publish(ctx context.Context, p Params) (Result, error)
 ```
+
+**Update modes** (beckn.yaml `publishDirectives[].updateMode`), set per submission in `Directives.UpdateMode`:
+
+- **MERGE** (the default when unset): the submission is merged into the catalog's prior content with `catalog.Merge`, and that merged catalog is what gets diffed, baselined and written as `latest`. Submitted resources and offers are upserted by id. A resubmitted item replaces the prior one whole; it is not patched field by field. Submitted top-level fields replace the prior values, and anything not submitted is kept. MERGE never removes anything.
+- **FULL**: the submission is the catalog's complete content. Any prior resource or offer it leaves out is recorded as a removal. This is the only way to delete items.
+
+With no prior state, both modes publish the submission as the baseline.
 
 ### `pkg/catalog/store`
 
